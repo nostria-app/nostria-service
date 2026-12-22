@@ -8,6 +8,13 @@ POST /api/account/verify-store-purchase
 
 ## Request
 
+For Apple, send `Authorization: Nostr <NIP-98 token>` for the exact POST URL.
+The signer must match `pubkey`. A new subscription must carry the matching
+`appAccountToken` from StoreKit. The client and server derive this UUIDv8 from
+the first 16 bytes of SHA-256 of `nostria:app-store:<lowercase hex pubkey>`,
+with UUID version and variant bits set. Older purchases without a token can
+only restore the account already linked to that original transaction.
+
 ```json
 {
   "purchaseToken": "<jws or purchase token>",
@@ -44,7 +51,11 @@ Idempotent on `storeTransactionId` (same transaction returns `alreadyProcessed: 
 
 ## Product catalog
 
-Defined in `src/services/storeProductCatalog.ts`. Primary App Store SKU:
+The iOS paywall uses the intersection of StoreKit products and the service catalog.
+Configure auto-renewable subscriptions in one group for Basic, Premium and Premium+.
+The IDs are `nostria_{basic|premium|premium_plus}_{monthly|quarterly|yearly}`.
+Use a matching 1, 3 or 12 month duration and localize the name, benefits and price.
+The legacy one-time username test is excluded. The primary SKU is shown below.
 
 | Product ID | Tier | Cycle | Price (cents) |
 | --- | --- | --- | --- |
@@ -109,8 +120,9 @@ Handled notification types:
 
 | Type | Effect |
 | --- | --- |
-| `SUBSCRIBED`, `DID_RENEW`, `OFFER_REDEEMED`, `ONE_TIME_CHARGE` | New payment row + subscription extended |
-| `REFUND`, `REVOKE`, `EXPIRED`, `GRACE_PERIOD_EXPIRED` | Subscription expiry cut to the store expiry |
+| `SUBSCRIBED`, `DID_RENEW`, `OFFER_REDEEMED` | Apply an active transaction once |
+| `REFUND`, `REVOKE` | End the matching period only when Apple confirms revocation |
+| `EXPIRED`, `GRACE_PERIOD_EXPIRED` | Access lapses at the verified expiry |
 | `TEST` | Acknowledged (use "Request a Test Notification" in App Store Connect) |
 | Everything else | Logged and ignored |
 
@@ -128,7 +140,7 @@ GET https://api.nostria.app/api/store/config
 ```
 
 Returns whether App Store verification is configured, which env vars are missing, the bundle
-id, environment preference, and the product catalog. No secrets are exposed. The iOS debug
+id, environment preference, and the product catalog. No secrets are exposed. The development iOS debug
 panel in the app (Settings → About → In-App Purchase Debug) reads this endpoint.
 
 ### Google Play
@@ -146,8 +158,8 @@ Link the Play Console app to a Google Cloud service account with **Android Publi
 1. Client completes StoreKit / Play Billing purchase.
 2. Client posts token + pubkey to this endpoint.
 3. Service verifies with Apple/Google.
-4. Creates a paid `payments` row (`paymentType` = `app-store` \| `play-store`).
-5. Creates or extends the `accounts` subscription (uses store `expiresDate` when present).
+4. Atomically records the payment and applies the subscription. Apple requires a future `expiresDate`.
+5. The client caches the verified account and finishes the StoreKit transaction. Restore follows the same verification path.
 
 ## Database
 

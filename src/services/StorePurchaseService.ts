@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
 import { v4 as uuidv4 } from 'uuid';
 
 import config from '../config';
+import type PrismaAccountRepository from '../database/PrismaAccountRepository';
+import type PrismaPaymentRepository from '../database/PrismaPaymentRepository';
 import RepositoryFactory from '../database/RepositoryFactory';
 import { now } from '../helpers/now';
 import { Account } from '../models/account';
@@ -47,17 +50,26 @@ export interface StoreRenewalResult {
   reason?: string;
 }
 
-const TIER_PRIORITY: Record<Tier, number> = {
-  free: 0,
-  basic: 1,
-  premium: 2,
-  premium_plus: 3,
-};
+// UUIDv8 derived identically in InAppPurchaseService. Apple carries it across renewals.
+function appleAccountToken(pubkey: string): string {
+  const bytes = createHash('sha256').update(`nostria:app-store:${pubkey}`).digest();
+  bytes[6] = (bytes[6] & 0x0f) | 0x80;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+interface StoreTransaction {
+  store: StoreName;
+  transactionId: string;
+  originalTransactionId: string;
+  productId: string;
+  purchaseDateMs: number;
+  expiresDateMs?: number;
+  appAccountToken?: string;
+}
 
 export class StorePurchaseService {
-  private readonly accountRepository = RepositoryFactory.getAccountRepository();
-  private readonly paymentRepository = RepositoryFactory.getPaymentRepository();
-
   async verifyAndActivate(input: VerifyStorePurchaseInput): Promise<VerifyStorePurchaseResult> {
     const pubkey = input.pubkey?.trim().toLowerCase();
     if (!pubkey || !/^[a-f0-9]{64}$/.test(pubkey)) {
@@ -78,6 +90,7 @@ export class StorePurchaseService {
     let originalTransactionId: string;
     let purchaseDateMs: number;
     let expiresDateMs: number | undefined;
+    let appAccountToken: string | undefined;
 
     if (input.store === 'app-store') {
       if (!appleIapVerifier.isConfigured()) {
@@ -88,6 +101,7 @@ export class StorePurchaseService {
       }
 
       const verified = await appleIapVerifier.verify(token, input.productId);
+      appAccountToken = String(verified.raw.appAccountToken || '').toLowerCase();
       productId = verified.productId;
       transactionId = verified.transactionId;
       originalTransactionId = verified.originalTransactionId;
@@ -119,22 +133,65 @@ export class StorePurchaseService {
       );
     }
 
+    return RepositoryFactory.withStoreTransaction(originalTransactionId, async (accounts, payments) => {
+      const previous = await payments.getLatestByStoreOriginalTransactionId(originalTransactionId);
+      if (previous && (previous.pubkey !== pubkey || previous.paymentType !== input.store)) {
+        throw new StorePurchaseError(409, 'Subscription belongs to another account');
+      }
+      // Legacy purchases without a token can only restore a previously linked subscription.
+      if (input.store === 'app-store' && (!previous || appAccountToken) &&
+          appAccountToken !== appleAccountToken(pubkey)) {
+        throw new StorePurchaseError(409, 'App Store purchase does not match this account');
+      }
+      return this.activate(accounts, payments, pubkey, {
+        store: input.store, productId, transactionId, originalTransactionId, purchaseDateMs, expiresDateMs,
+      }, input.username);
+    });
+  }
+
+  private async activate(
+    accounts: PrismaAccountRepository,
+    payments: PrismaPaymentRepository,
+    pubkey: string,
+    transaction: StoreTransaction,
+    username?: string | null
+  ): Promise<VerifyStorePurchaseResult> {
+    const { store, productId, transactionId, originalTransactionId, purchaseDateMs, expiresDateMs } = transaction;
     const catalogProduct = getStoreProduct(productId);
     if (!catalogProduct) {
-      throw new StorePurchaseError(400, `Unknown store productId: ${productId}`);
+      throw new StorePurchaseError(400, 'Unknown store product');
+    }
+    if (store === 'app-store' && catalogProduct.kind !== 'subscription') {
+      throw new StorePurchaseError(400, 'Unsupported App Store product');
+    }
+    if (catalogProduct.kind === 'subscription' &&
+        (store === 'app-store' || expiresDateMs !== undefined) &&
+        (!expiresDateMs || !Number.isFinite(expiresDateMs) || expiresDateMs <= now())) {
+      throw new StorePurchaseError(400, 'Subscription is expired or has no valid expiry');
     }
 
     // Idempotency: if this store transaction was already applied, return success
-    const existingPayment = await this.paymentRepository.getByStoreTransactionId(transactionId);
+    const existingPayment = await payments.getByStoreTransactionId(transactionId);
     if (existingPayment) {
-      if (existingPayment.pubkey !== pubkey) {
+      if (existingPayment.pubkey !== pubkey || existingPayment.paymentType !== store) {
         throw new StorePurchaseError(
           409,
           'This store transaction is already linked to a different account'
         );
       }
 
-      const account = await this.accountRepository.getByPubkey(pubkey);
+      let account = await accounts.getByPubkey(pubkey);
+      // Older releases could persist a paid row before username validation failed.
+      // Restore only the period Apple still verifies, never add another billing cycle.
+      if (store === 'app-store' && expiresDateMs && (!account?.expires || account.expires <= now())) {
+        account = await this.applySubscriptionToAccount(accounts, {
+          pubkey,
+          tier: catalogProduct.tier,
+          billingCycle: catalogProduct.billingCycle,
+          priceCents: existingPayment.priceCents,
+          expiresDateMs,
+        });
+      }
       if (!account) {
         throw new StorePurchaseError(500, 'Payment exists but account is missing');
       }
@@ -144,7 +201,7 @@ export class StorePurchaseService {
         alreadyProcessed: true,
         paymentId: existingPayment.id,
         account,
-        store: input.store,
+        store,
         productId,
         transactionId,
       };
@@ -164,9 +221,9 @@ export class StorePurchaseService {
     const payment: Payment = {
       id: paymentId,
       type: 'payment',
-      paymentType: input.store,
+      paymentType: store,
       lnHash: originalTransactionId || transactionId,
-      lnInvoice: input.store === 'app-store' ? 'app-store' : 'play-store',
+      lnInvoice: store,
       lnAmountSat: 0,
       purpose: 'subscription',
       tier,
@@ -176,7 +233,7 @@ export class StorePurchaseService {
       isPaid: true,
       paid: purchaseDateMs || ts,
       applied: ts,
-      expires: ts, // store payment records don't need an invoice TTL
+      expires: expiresDateMs ?? ts,
       created: ts,
       modified: ts,
       storeTransactionId: transactionId,
@@ -184,19 +241,19 @@ export class StorePurchaseService {
       storeProductId: productId,
     };
 
-    await this.paymentRepository.create(payment);
+    await payments.create(payment);
 
-    const account = await this.applySubscriptionToAccount({
+    const account = await this.applySubscriptionToAccount(accounts, {
       pubkey,
       tier,
       billingCycle,
       priceCents,
       expiresDateMs,
-      username: input.username,
+      username,
     });
 
     logger.info(
-      `Store purchase activated: store=${input.store} product=${productId} ` +
+      `Store purchase activated: store=${store} product=${productId} ` +
         `tx=${transactionId} pubkey=${pubkey.substring(0, 16)}... tier=${tier}`
     );
 
@@ -205,122 +262,47 @@ export class StorePurchaseService {
       alreadyProcessed: false,
       paymentId,
       account,
-      store: input.store,
+      store,
       productId,
       transactionId,
     };
   }
 
-  /**
-   * Apply an App Store / Play Store renewal (or refund) reported by a server notification.
-   * Resolves the account from an earlier payment with the same original transaction id.
-   */
-  async applyStoreRenewal(params: {
-    store: StoreName;
-    transactionId: string;
-    originalTransactionId: string;
-    productId: string;
-    purchaseDateMs: number;
-    expiresDateMs?: number;
-    revoked?: boolean;
-  }): Promise<StoreRenewalResult> {
-    const previous = await this.paymentRepository.getLatestByStoreOriginalTransactionId(
-      params.originalTransactionId
-    );
-
-    if (!previous) {
-      return { handled: false, reason: 'No prior payment for this original transaction id' };
-    }
-
-    const pubkey = previous.pubkey as string;
-
-    if (params.revoked) {
-      await this.revokeSubscription(pubkey, params.expiresDateMs);
-      return { handled: true, pubkey, action: 'revoked' };
-    }
-
-    const existingPayment = await this.paymentRepository.getByStoreTransactionId(
-      params.transactionId
-    );
-    if (existingPayment) {
-      return { handled: true, pubkey, action: 'already-processed' };
-    }
-
-    const catalogProduct = getStoreProduct(params.productId);
-    if (!catalogProduct) {
-      return { handled: false, reason: `Unknown store productId: ${params.productId}` };
-    }
-
-    const tier = catalogProduct.tier;
-    const billingCycle = catalogProduct.billingCycle;
-    const priceCents = resolvePriceCents(catalogProduct);
-    const ts = now();
-
-    const payment: Payment = {
-      id: `payment-store-${uuidv4()}`,
-      type: 'payment',
-      paymentType: params.store,
-      lnHash: params.originalTransactionId,
-      lnInvoice: params.store,
-      lnAmountSat: 0,
-      purpose: 'subscription',
-      tier,
-      billingCycle,
-      priceCents,
-      pubkey,
-      isPaid: true,
-      paid: params.purchaseDateMs || ts,
-      applied: ts,
-      expires: ts,
-      created: ts,
-      modified: ts,
-      storeTransactionId: params.transactionId,
-      storeOriginalTransactionId: params.originalTransactionId,
-      storeProductId: params.productId,
-    };
-
-    await this.paymentRepository.create(payment);
-
-    await this.applySubscriptionToAccount({
-      pubkey,
-      tier,
-      billingCycle,
-      priceCents,
-      expiresDateMs: params.expiresDateMs,
+  async applyStoreRenewal(
+    transaction: StoreTransaction & { revoked?: boolean }
+  ): Promise<StoreRenewalResult> {
+    return RepositoryFactory.withStoreTransaction(transaction.originalTransactionId, async (accounts, payments) => {
+      const previous = await payments.getLatestByStoreOriginalTransactionId(transaction.originalTransactionId);
+      if (!previous || previous.paymentType !== transaction.store) {
+        return { handled: false, reason: 'No prior payment for this original transaction id' };
+      }
+      const pubkey = previous.pubkey;
+      if (transaction.appAccountToken && transaction.appAccountToken.toLowerCase() !== appleAccountToken(pubkey)) {
+        return { handled: false, reason: 'Subscription account mismatch' };
+      }
+      if (transaction.revoked) {
+        const account = await accounts.getByPubkey(pubkey);
+        // A delayed refund or expiry must not cancel a newer or independently extended plan.
+        if (previous.storeTransactionId !== transaction.transactionId || !account?.expires ||
+            account.expires !== transaction.expiresDateMs || account.expires <= now()) {
+          return { handled: true, action: 'already-processed' };
+        }
+        const ts = now();
+        await accounts.update({ ...account, expires: ts, modified: ts });
+        return { handled: true, pubkey, action: 'revoked' };
+      }
+      if (!getStoreProduct(transaction.productId) || transaction.purchaseDateMs < (previous.paid ?? 0)) {
+        return { handled: false, reason: 'Unknown or superseded product' };
+      }
+      const result = await this.activate(accounts, payments, pubkey, transaction);
+      return {
+        handled: true, pubkey, action: result.alreadyProcessed ? 'already-processed' : 'renewed',
+        paymentId: result.paymentId,
+      };
     });
-
-    logger.info(
-      `Store renewal applied: store=${params.store} product=${params.productId} ` +
-        `tx=${params.transactionId} pubkey=${pubkey.substring(0, 16)}...`
-    );
-
-    return { handled: true, pubkey, action: 'renewed', paymentId: payment.id };
   }
 
-  /** Cut a subscription short after a refund/revocation reported by the store. */
-  private async revokeSubscription(pubkey: string, expiresDateMs?: number): Promise<void> {
-    const account = await this.accountRepository.getByPubkey(pubkey);
-    if (!account) {
-      return;
-    }
-
-    const ts = now();
-    const newExpiry = Math.min(account.expires ?? ts, expiresDateMs ?? ts);
-
-    await this.accountRepository.update({
-      ...account,
-      expires: newExpiry,
-      modified: ts,
-    });
-
-    logger.warn(
-      `Store subscription revoked for ${pubkey.substring(0, 16)}..., expires=${new Date(
-        newExpiry
-      ).toISOString()}`
-    );
-  }
-
-  private async applySubscriptionToAccount(params: {
+  private async applySubscriptionToAccount(accounts: PrismaAccountRepository, params: {
     pubkey: string;
     tier: Tier;
     billingCycle: BillingCycle;
@@ -339,7 +321,7 @@ export class StorePurchaseService {
       if (usernameError) {
         throw new StorePurchaseError(400, usernameError);
       }
-      const taken = await this.accountRepository.isUsernameTaken(trimmedUsername, pubkey);
+      const taken = await accounts.isUsernameTaken(trimmedUsername, pubkey);
       if (taken) {
         throw new StorePurchaseError(409, 'Username is already taken');
       }
@@ -356,51 +338,24 @@ export class StorePurchaseService {
       entitlements: tierDetails.entitlements,
     };
 
-    let existing = await this.accountRepository.getByPubkey(pubkey);
+    const existing = await accounts.getByPubkey(pubkey);
 
-    // Prefer Apple/Google-provided expiry when present; otherwise extend by billing cycle.
-    const computeExpiry = (currentExpires?: number): number => {
-      if (expiresDateMs && expiresDateMs > ts) {
-        // For renewals of existing paid periods, take the later of store expiry vs extended
-        if (currentExpires && currentExpires > ts) {
-          return Math.max(currentExpires, expiresDateMs);
-        }
-        return expiresDateMs;
-      }
-      return extendExpiry(currentExpires, billingCycle);
-    };
-
+    const newExpiry = expiresDateMs ?? extendExpiry(existing?.expires, billingCycle);
     if (existing) {
-      const newExpiry = computeExpiry(existing.expires);
-      const currentTier = existing.tier as Tier;
-      const newTier: Tier =
-        TIER_PRIORITY[tier] >= TIER_PRIORITY[currentTier] ? tier : currentTier;
-
-      const canHaveUsername =
-        (newTier !== 'free' &&
-          config.tiers[newTier].entitlements.features.includes('USERNAME')) ||
-        subscription.entitlements.features.includes('USERNAME');
-
-      const updated: Account = {
+      if (expiresDateMs && (existing.expires ?? 0) > expiresDateMs) {
+        return existing;
+      }
+      return accounts.update({
         ...existing,
-        tier: newTier,
-        subscription: {
-          ...subscription,
-          tier: newTier,
-          entitlements: config.tiers[newTier].entitlements,
-        },
+        tier,
+        subscription,
         expires: newExpiry,
         modified: ts,
-        username:
-          canHaveUsername && username
-            ? username
-            : existing.username,
-      };
-
-      return this.accountRepository.update(updated);
+        username: subscription.entitlements.features.includes('USERNAME') && username
+          ? username : existing.username,
+      });
     }
 
-    const newExpiry = computeExpiry(undefined);
     const canHaveUsername = subscription.entitlements.features.includes('USERNAME');
 
     const account: Account = {
@@ -415,7 +370,7 @@ export class StorePurchaseService {
       modified: ts,
     };
 
-    return this.accountRepository.create(account);
+    return accounts.create(account);
   }
 }
 

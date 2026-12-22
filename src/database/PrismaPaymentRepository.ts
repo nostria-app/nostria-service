@@ -1,11 +1,12 @@
+import type { Prisma } from '@prisma/client';
 import { Payment } from "../models/payment";
 import { PrismaBaseRepository } from "./PrismaBaseRepository";
 import logger from "../utils/logger";
 import { now } from "../helpers/now";
 
 class PrismaPaymentRepository extends PrismaBaseRepository {
-  constructor() {
-    super('payment');
+  constructor(client?: Prisma.TransactionClient) {
+    super('payment', client);
   }
 
   private transformPrismaPaymentToPayment(prismaPayment: any): Payment {
@@ -139,7 +140,7 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
     try {
       const result = await this.prisma.payment.findFirst({
         where: { storeOriginalTransactionId },
-        orderBy: { created: 'desc' },
+        orderBy: [{ paid: 'desc' }, { created: 'desc' }],
       });
 
       return result ? this.transformPrismaPaymentToPayment(result) : null;

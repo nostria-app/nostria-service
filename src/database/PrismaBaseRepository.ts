@@ -1,14 +1,14 @@
-import { PrismaClient, Prisma } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { prisma } from './prismaClient';
 import logger from '../utils/logger';
 import { now } from '../helpers/now';
 
 export abstract class PrismaBaseRepository {
-  protected prisma: PrismaClient;
+  protected prisma: Prisma.TransactionClient;
   protected entityName: string;
 
-  constructor(entityName: string) {
-    this.prisma = prisma;
+  constructor(entityName: string, client: Prisma.TransactionClient = prisma) {
+    this.prisma = client;
     this.entityName = entityName;
   }
 

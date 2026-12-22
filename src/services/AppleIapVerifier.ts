@@ -1,5 +1,3 @@
-import { importPKCS8, SignJWT } from 'jose';
-
 import logger from '../utils/logger';
 
 export interface AppleTransactionInfo {
@@ -35,8 +33,8 @@ interface AppleApiTransactionResponse {
   signedTransactionInfo: string;
 }
 
-const PRODUCTION_HOST = 'https://api.storekit.itunes.apple.com';
-const SANDBOX_HOST = 'https://api.storekit-sandbox.itunes.apple.com';
+const PRODUCTION_HOST = 'https://api.storekit.apple.com';
+const SANDBOX_HOST = 'https://api.storekit-sandbox.apple.com';
 
 /**
  * Verifies App Store purchases via StoreKit 2 JWS and/or App Store Server API.
@@ -108,7 +106,7 @@ export class AppleIapVerifier {
       throw new Error(`Product mismatch: expected ${expectedProductId}, got ${info.productId}`);
     }
 
-    if (info.revocationDateMs) {
+    if (info.revocationDateMs || info.raw.isUpgraded === true) {
       throw new Error('Transaction has been revoked or refunded by Apple');
     }
 
@@ -196,19 +194,19 @@ export class AppleIapVerifier {
       payload.originalTransactionId || payload.transactionId || ''
     );
     const productId = String(payload.productId || '');
-    const purchaseDateMs = Number(payload.purchaseDate || payload.purchaseDateMs || Date.now());
+    const purchaseDateMs = Number(payload.purchaseDate || payload.purchaseDateMs);
     const expiresDateMs = payload.expiresDate
       ? Number(payload.expiresDate)
       : payload.expiresDateMs
         ? Number(payload.expiresDateMs)
         : undefined;
 
-    if (!transactionId || !productId) {
+    if (!transactionId || !productId || !Number.isFinite(purchaseDateMs) || purchaseDateMs <= 0) {
       throw new Error('Apple transaction payload missing transactionId or productId');
     }
 
     const bundleId = payload.bundleId ? String(payload.bundleId) : undefined;
-    if (bundleId && this.bundleId && bundleId !== this.bundleId) {
+    if (bundleId !== this.bundleId) {
       throw new Error(`Bundle id mismatch: expected ${this.bundleId}, got ${bundleId}`);
     }
 
@@ -231,6 +229,7 @@ export class AppleIapVerifier {
       throw new Error('App Store Server API credentials are not configured');
     }
 
+    const { importPKCS8, SignJWT } = await import('jose');
     let privateKey;
     try {
       privateKey = await importPKCS8(this.privateKeyPem, 'ES256');
@@ -265,6 +264,7 @@ export class AppleIapVerifier {
   }
 
   private async fetchTransactionFromApi(transactionId: string): Promise<AppleTransactionInfo> {
+    if (!/^\d+$/.test(transactionId)) throw new Error('Invalid Apple transaction id');
     const jwt = await this.createApiToken();
     let lastError: Error | undefined;
 
@@ -273,6 +273,7 @@ export class AppleIapVerifier {
       try {
         const response = await fetch(url, {
           method: 'GET',
+          signal: AbortSignal.timeout(10000),
           headers: {
             Authorization: `Bearer ${jwt}`,
             Accept: 'application/json',
@@ -304,7 +305,12 @@ export class AppleIapVerifier {
 
         // signedTransactionInfo is itself a JWS — decode payload (already server-authenticated)
         const payload = this.decodeJwsPayload(data.signedTransactionInfo);
-        return this.toTransactionInfo(payload);
+        const info = this.toTransactionInfo(payload);
+        if (info.transactionId !== transactionId ||
+            info.environment !== (host === PRODUCTION_HOST ? 'Production' : 'Sandbox')) {
+          throw new Error('Unexpected App Store transaction or environment');
+        }
+        return info;
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
         if (lastError.message.includes('(401)')) {

@@ -129,6 +129,20 @@ const generateAdminNIP98 = async (method = 'GET', url = '/api/account/list'): Pr
   };
 };
 
+describe('App Store purchase authentication', () => {
+  const url = '/api/account/verify-store-purchase';
+  const purchase = { pubkey: 'a'.repeat(64), purchaseToken: '123', store: 'app-store' };
+
+  it('requires NIP-98 before looking up a transaction', async () => {
+    await request(app).post(url).send(purchase).expect(401);
+  });
+
+  it('rejects a purchase naming a different account than the signer', async () => {
+    const { token } = await generateNIP98('POST', url);
+    await request(app).post(url).set('Authorization', `Nostr ${token}`).send(purchase).expect(403);
+  });
+});
+
 describe('Account API', () => {
   let account: Account;
 

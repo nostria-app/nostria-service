@@ -287,7 +287,7 @@ const toAccountDto = ({ pubkey, username, created, tier, expires, subscription, 
   lastLoginDate,
   tier,
   expires,
-  entitlements: subscription?.entitlements,
+  entitlements: expires && expires <= now() ? DEFAULT_SUBSCRIPTION.entitlements : subscription?.entitlements,
 });
 
 /**
@@ -517,6 +517,10 @@ router.post('/', signupRateLimit, async (req: AddAccountRequest, res: AddAccount
         return res.status(400).json({ error: 'Payment is for different pubkey' });
       }
 
+      if (payment.paymentType === 'app-store' || payment.paymentType === 'play-store') {
+        return res.status(400).json({ error: 'Store purchases must be verified with the store' });
+      }
+
       if ((payment.purpose || 'subscription') !== 'subscription') {
         return res.status(400).json({ error: 'Payment is not a subscription payment' });
       }
@@ -669,6 +673,10 @@ router.post('/renew', authUser, async (req: RenewSubscriptionRequest, res: Renew
       return res.status(400).json({ error: 'Payment is for different pubkey' });
     }
 
+    if (payment.paymentType === 'app-store' || payment.paymentType === 'play-store') {
+      return res.status(400).json({ error: 'Store purchases must be verified with the store' });
+    }
+
     if ((payment.purpose || 'subscription') !== 'subscription') {
       return res.status(400).json({ error: 'Payment is not a subscription payment' });
     }
@@ -797,7 +805,7 @@ interface VerifyStorePurchaseBody {
  *     description: |
  *       Verifies an App Store (StoreKit 2) or Google Play purchase token with the platform,
  *       creates a paid payment record, and creates or extends the user's subscription.
- *       Idempotent on store transaction id.
+ *       App Store purchases require NIP-98 authentication matching the pubkey. Idempotent on store transaction id.
  *     tags:
  *       - Account
  *     requestBody:
@@ -825,7 +833,8 @@ interface VerifyStorePurchaseBody {
 router.post(
   '/verify-store-purchase',
   signupRateLimit,
-  async (req: Request<{}, any, VerifyStorePurchaseBody>, res: Response) => {
+  (req, res, next) => req.body?.store === 'app-store' ? requireNIP98Auth(req, res, next) : next(),
+  async (req: NIP98AuthenticatedRequest<{}, unknown, VerifyStorePurchaseBody>, res: Response) => {
     try {
       const { purchaseToken, pubkey, store, productId, username, jwsRepresentation } = req.body || {};
 
@@ -833,6 +842,10 @@ router.post(
         return res.status(400).json({
           error: 'purchaseToken, pubkey, and store are required',
         });
+      }
+
+      if (store === 'app-store' && req.authenticatedPubkey !== pubkey) {
+        return res.status(403).json({ error: 'Purchase account does not match signer' });
       }
 
       const result = await storePurchaseService.verifyAndActivate({
@@ -861,7 +874,7 @@ router.post(
 
       const message = error instanceof Error ? error.message : 'Failed to verify store purchase';
       logger.error(`Error verifying store purchase: ${message}`);
-      return res.status(400).json({ error: message });
+      return res.status(400).json({ error: 'Store verification failed' });
     }
   }
 );

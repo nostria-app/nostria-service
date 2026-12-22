@@ -1,3 +1,4 @@
+import type { Prisma } from '@prisma/client';
 import { Account } from "../models/account";
 import { PrismaBaseRepository } from "./PrismaBaseRepository";
 import logger from "../utils/logger";
@@ -5,8 +6,8 @@ import { now } from "../helpers/now";
 import { AccountSubscription } from "../models/accountSubscription";
 
 class PrismaAccountRepository extends PrismaBaseRepository {
-  constructor() {
-    super('account');
+  constructor(client?: Prisma.TransactionClient) {
+    super('account', client);
   }
 
   private transformPrismaAccountToAccount(prismaAccount: any): Account {

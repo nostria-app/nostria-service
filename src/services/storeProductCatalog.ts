@@ -18,6 +18,9 @@ export interface StoreProductDefinition {
  * Angular InAppPurchaseService catalog in the nostria client.
  */
 export const STORE_PRODUCTS: StoreProductDefinition[] = [
+  { productId: 'nostria_basic_monthly', tier: 'basic', billingCycle: 'monthly', priceCents: 500, kind: 'subscription' },
+  { productId: 'nostria_basic_quarterly', tier: 'basic', billingCycle: 'quarterly', priceCents: 1500, kind: 'subscription' },
+  { productId: 'nostria_basic_yearly', tier: 'basic', billingCycle: 'yearly', priceCents: 4800, kind: 'subscription' },
   {
     productId: 'nostria_premium_monthly',
     tier: 'premium',

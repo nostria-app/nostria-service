@@ -32,7 +32,7 @@ export interface AppleNotificationResult {
 }
 
 /** Notification types that grant or extend access. */
-const RENEWAL_TYPES = new Set(['SUBSCRIBED', 'DID_RENEW', 'OFFER_REDEEMED', 'ONE_TIME_CHARGE']);
+const RENEWAL_TYPES = new Set(['SUBSCRIBED', 'DID_RENEW', 'OFFER_REDEEMED']);
 
 /** Notification types that end access. */
 const REVOKE_TYPES = new Set(['REFUND', 'REVOKE', 'EXPIRED', 'GRACE_PERIOD_EXPIRED']);
@@ -79,44 +79,30 @@ export class AppleNotificationService {
       return { ...base, reason: 'Transaction payload has no transactionId' };
     }
 
-    // Re-fetch from Apple over TLS so we never trust an unauthenticated POST body.
-    let transaction;
-    if (appleIapVerifier.hasServerApiCredentials()) {
-      transaction = await appleIapVerifier.getTransaction(transactionId);
-    } else {
-      logger.warn(
-        'App Store Server API credentials missing — notification transaction is not re-verified'
-      );
-      transaction = appleIapVerifier.parseTransactionPayload(decodedTransaction);
+    if (!RENEWAL_TYPES.has(notificationType) && !REVOKE_TYPES.has(notificationType)) {
+      return { ...base, handled: true, action: 'ignored' };
     }
 
-    if (RENEWAL_TYPES.has(notificationType)) {
-      const result = await storePurchaseService.applyStoreRenewal({
-        store: 'app-store',
-        transactionId: transaction.transactionId,
-        originalTransactionId: transaction.originalTransactionId,
-        productId: transaction.productId,
-        purchaseDateMs: transaction.purchaseDateMs,
-        expiresDateMs: transaction.expiresDateMs,
-      });
-      return this.toResult(base, result);
+    // The envelope is an untrusted lookup hint. Only Apple's API can authorize a change.
+    const tx = await appleIapVerifier.getTransaction(transactionId);
+    const revoked = !!tx.revocationDateMs;
+    if (tx.raw.isUpgraded === true || (!revoked && (!tx.expiresDateMs || tx.expiresDateMs <= Date.now()))) {
+      return { ...base, handled: true, action: 'ignored' };
     }
-
-    if (REVOKE_TYPES.has(notificationType)) {
-      const result = await storePurchaseService.applyStoreRenewal({
-        store: 'app-store',
-        transactionId: transaction.transactionId,
-        originalTransactionId: transaction.originalTransactionId,
-        productId: transaction.productId,
-        purchaseDateMs: transaction.purchaseDateMs,
-        expiresDateMs: transaction.expiresDateMs,
-        revoked: true,
-      });
-      return this.toResult(base, result);
+    if (REVOKE_TYPES.has(notificationType) && !revoked) {
+      return { ...base, handled: false, reason: 'Apple did not confirm revocation' };
     }
-
-    // DID_CHANGE_RENEWAL_STATUS, DID_FAIL_TO_RENEW, PRICE_INCREASE, etc. are informational.
-    return { ...base, handled: true, action: 'ignored' };
+    const result = await storePurchaseService.applyStoreRenewal({
+      store: 'app-store',
+      transactionId: tx.transactionId,
+      originalTransactionId: tx.originalTransactionId,
+      productId: tx.productId,
+      purchaseDateMs: tx.purchaseDateMs,
+      expiresDateMs: tx.expiresDateMs,
+      appAccountToken: typeof tx.raw.appAccountToken === 'string' ? tx.raw.appAccountToken : undefined,
+      revoked,
+    });
+    return this.toResult(base, result);
   }
 
   private toResult(

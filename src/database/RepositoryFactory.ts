@@ -1,3 +1,4 @@
+import { prisma } from './prismaClient';
 import PrismaAccountRepository from './PrismaAccountRepository';
 import PrismaBackupJobRepository from './PrismaBackupJobRepository';
 import PrismaPaymentRepository from './PrismaPaymentRepository';
@@ -105,6 +106,17 @@ class RepositoryFactory {
   private static prismaNotificationSubscriptionRepository?: PrismaNotificationSubscriptionRepository;
   private static prismaNotificationSettingsRepository?: PrismaNotificationSettingsRepository;
   private static prismaInvestorRepository?: PrismaInvestorRepository;
+
+  static async withStoreTransaction<T>(
+    originalId: string,
+    apply: (accounts: PrismaAccountRepository, payments: PrismaPaymentRepository) => Promise<T>
+  ): Promise<T> {
+    return prisma.$transaction(async tx => {
+      // Serialize restores, first claims and notifications even before a payment row exists.
+      await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${originalId}, 0))`;
+      return apply(new PrismaAccountRepository(tx), new PrismaPaymentRepository(tx));
+    });
+  }
 
   static getAccountRepository(): IAccountRepository {
     if (!this.prismaAccountRepository) {
