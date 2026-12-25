@@ -1,3 +1,4 @@
+import config from '../config';
 import { prisma } from '../database/prismaClient';
 import appleIapVerifier from './AppleIapVerifier';
 import appleNotifications from './AppleNotificationService';
@@ -12,7 +13,7 @@ const productId = 'nostria_premium_monthly';
 const appAccountToken = '261c8488-dad6-8da6-b5e2-9253338133e3';
 const purchase = { pubkey, purchaseToken: '123', productId, store: 'app-store' as const };
 const tx = {
-  originalTransactionId: '121', transactionId: '123', productId, environment: 'Production',
+  originalTransactionId: '121', transactionId: '123', productId, environment: 'Production' as const,
   purchaseDateMs: Date.now() - 1000, expiresDateMs: Date.now() + 60000, raw: { appAccountToken },
 };
 const payment = {
@@ -100,6 +101,105 @@ it('ignores stale refunds and immediately ends the current refunded period', asy
   expect(db.account.update).not.toHaveBeenCalled();
   await service.applyStoreRenewal(refund);
   expect(Number(db.account.update.mock.calls[0][0].data.expires)).toBeLessThanOrEqual(Date.now());
+});
+
+describe('TestFlight', () => {
+  const sandbox = { ...tx, environment: 'Sandbox' as const };
+  const sandboxPayment = { ...payment, isSandbox: true, isPaid: false, priceCents: 0 };
+
+  beforeEach(() => {
+    jest.mocked(appleIapVerifier.verify).mockResolvedValue(sandbox);
+  });
+
+  it('grants full privileges until Apple expiry without recording money or a paid invoice', async () => {
+    const result = await service.verifyAndActivate(purchase);
+    expect(result.isSandbox).toBe(true);
+    expect(result.account).toMatchObject({
+      tier: 'premium', expires: tx.expiresDateMs,
+      subscription: { isSandbox: true, entitlements: config.tiers.premium.entitlements },
+    });
+    expect(db.payment.create.mock.calls[0][0].data).toMatchObject({
+      isSandbox: true, priceCents: 0, isPaid: false, paid: null, lnAmountSat: 0,
+    });
+    expect(db.payment.findFirst.mock.calls[0][0].where).toEqual({
+      storeOriginalTransactionId: '121', isSandbox: true,
+    });
+    expect(db.payment.findUnique.mock.calls[0][0].where).toEqual({
+      storeTransactionId_isSandbox: { storeTransactionId: '123', isSandbox: true },
+    });
+    db.payment.findFirst.mockResolvedValue(sandboxPayment);
+    db.payment.findUnique.mockResolvedValue(sandboxPayment);
+    db.account.findUnique.mockResolvedValue(result.account);
+    await expect(service.verifyAndActivate(purchase)).resolves.toMatchObject({ alreadyProcessed: true });
+    expect(db.payment.create).toHaveBeenCalledTimes(1);
+    expect(db.account.update).not.toHaveBeenCalled();
+  });
+
+  it.each([null, Date.now() + 30000, tx.expiresDateMs])(
+    'protects a real plan expiring at %s from purchases, renewals and refunds', async expires => {
+      db.account.findUnique.mockResolvedValue({ pubkey, tier: 'basic', expires, username: 'existing' });
+      const result = await service.verifyAndActivate({ ...purchase, username: 'replacement' });
+      expect(result.account).toMatchObject({ tier: 'basic', username: 'existing' });
+      expect(result.account.subscription?.isSandbox).toBeFalsy();
+      db.payment.findFirst.mockResolvedValue(sandboxPayment);
+      const event = { ...sandbox, store: purchase.store, isSandbox: true };
+      await service.applyStoreRenewal({ ...event, transactionId: '124', expiresDateMs: tx.expiresDateMs + 60000 });
+      await service.applyStoreRenewal({ ...event, revoked: true });
+      expect(db.account.update).not.toHaveBeenCalled();
+    }
+  );
+
+  it('ends the matching sandbox period on refund and leaves other periods intact', async () => {
+    db.payment.findFirst.mockResolvedValue(sandboxPayment);
+    const event = { ...sandbox, store: purchase.store, isSandbox: true, revoked: true };
+    const account = { pubkey, tier: 'premium', expires: tx.expiresDateMs };
+    db.account.findUnique.mockResolvedValueOnce({
+      ...account, subscription: { isSandbox: true, storeTransactionId: '999' },
+    });
+    await service.applyStoreRenewal(event);
+    expect(db.account.update).not.toHaveBeenCalled();
+    db.account.findUnique.mockResolvedValueOnce({
+      ...account, subscription: { isSandbox: true, storeTransactionId: tx.transactionId },
+    });
+    await expect(service.applyStoreRenewal(event)).resolves.toMatchObject({ action: 'revoked' });
+    expect(Number(db.account.update.mock.calls[0][0].data.expires)).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('replaces a longer sandbox plan immediately on a real purchase', async () => {
+    db.account.findUnique.mockResolvedValue({
+      pubkey, tier: 'premium_plus', expires: tx.expiresDateMs + 60000, subscription: { isSandbox: true },
+    });
+    jest.mocked(appleIapVerifier.verify).mockResolvedValue(tx);
+    const result = await service.verifyAndActivate(purchase);
+    expect(result.account).toMatchObject({
+      tier: 'premium', expires: tx.expiresDateMs, subscription: { isSandbox: false },
+    });
+    expect(db.payment.create.mock.calls[0][0].data).toMatchObject({
+      isSandbox: false, priceCents: 999, isPaid: true,
+    });
+  });
+
+  it('takes the renewal environment from Apple even when the envelope disagrees', async () => {
+    db.payment.findFirst.mockResolvedValue(sandboxPayment);
+    db.account.findUnique.mockResolvedValue({
+      pubkey, tier: 'premium', expires: tx.expiresDateMs, subscription: { isSandbox: true },
+    });
+    jest.spyOn(appleIapVerifier, 'decodeSignedPayload')
+      .mockReturnValueOnce({ notificationType: 'DID_RENEW', data: {
+        signedTransactionInfo: 'hint', environment: 'Production',
+      } })
+      .mockReturnValueOnce({ transactionId: '124' });
+    jest.spyOn(appleIapVerifier, 'getTransaction').mockResolvedValue({
+      ...sandbox, transactionId: '124', expiresDateMs: tx.expiresDateMs + 60000,
+    });
+    await expect(appleNotifications.handle('notification')).resolves.toMatchObject({
+      action: 'renewed', environment: 'Sandbox',
+    });
+    expect(db.payment.create.mock.calls[0][0].data).toMatchObject({ isSandbox: true, isPaid: false, priceCents: 0 });
+    expect(db.account.update.mock.calls[0][0].data).toMatchObject({
+      expires: BigInt(tx.expiresDateMs + 60000), subscription: { isSandbox: true },
+    });
+  });
 });
 
 it('never takes revocation instructions from an unverified notification envelope', async () => {

@@ -821,6 +821,23 @@ describe('Account API', () => {
       expect(response.body.error).toBe('Payment has not been completed');
     });
 
+    test('starts paid time and tier fresh when replacing a sandbox subscription', async () => {
+      const start = now();
+      mockAccountRepository.getByPubkey.mockResolvedValueOnce(testAccount({
+        pubkey: testAuth.pubkey, tier: 'premium_plus', expires: start + 86400000,
+        subscription: { ...DEFAULT_SUBSCRIPTION, tier: 'premium_plus', isSandbox: true },
+      }));
+      const paid = testPayment({ pubkey: testAuth.pubkey, tier: 'premium', isPaid: true });
+      mockPaymentRepository.get.mockResolvedValueOnce(paid);
+      mockAccountRepository.update.mockImplementation(async account => account);
+      const response = await request(app).post('/api/account/renew')
+        .set('Authorization', `Nostr ${testAuth.token}`).send({ paymentId: paid.id }).expect(200);
+      expect(response.body.tier).toBe('premium');
+      expect(response.body.isSandbox).toBeFalsy();
+      expect(response.body.expires).toBeGreaterThanOrEqual(start + 31 * 86400000);
+      expect(response.body.expires).toBeLessThanOrEqual(now() + 31 * 86400000);
+    });
+
     test('should renew subscription successfully when current subscription is active', async () => {
       const currentExpiry = now() + 30 * 24 * 60 * 60 * 1000; // 30 days from now
       const currentAccount = testAccount({
@@ -954,6 +971,16 @@ describe('Account API', () => {
       expect(mockPaymentRepository.getPaymentsByPubkey).toHaveBeenCalledWith(testAuth.pubkey, 50);
     });
 
+    test('labels sandbox history and uses the store date without a paid timestamp', async () => {
+      const sandbox = testPayment({ isSandbox: true, paymentType: 'app-store', priceCents: 0 });
+      mockPaymentRepository.getPaymentsByPubkey.mockResolvedValueOnce([sandbox]);
+      const response = await request(app).get('/api/account/subscription-history')
+        .set('Authorization', `Nostr ${testAuth.token}`).expect(200);
+      expect(response.body[0]).toMatchObject({
+        paymentId: sandbox.id, isSandbox: true, priceCents: 0, purchaseDate: sandbox.created,
+      });
+    });
+
     test('should return only paid payments as subscription history', async () => {
       const paidTimestamp = now() - 1000;
       const paidPayment = testPayment({
@@ -1021,6 +1048,15 @@ describe('Account API', () => {
   });
 
   describe('POST /api/account/:pubkey/extend', () => {
+    it('does not extend sandbox time manually', async () => {
+      const account = testAccount({ tier: 'premium', subscription: { ...DEFAULT_SUBSCRIPTION, isSandbox: true } });
+      const url = `/api/account/${account.pubkey}/extend`;
+      const auth = await generateAdminNIP98('POST', url);
+      mockAccountRepository.getByPubkey.mockResolvedValueOnce(account);
+      await request(app).post(url).set('Authorization', `Nostr ${auth.token}`).send({ months: 1 }).expect(400);
+      expect(mockAccountRepository.update).not.toHaveBeenCalled();
+    });
+
     it('should extend a premium subscription by 1 month', async () => {
       const premiumAccount = testAccount({
         tier: 'premium',

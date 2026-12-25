@@ -28,6 +28,7 @@ export interface Payment {
   expires: number;
 
   // Native store identifiers (App Store / Play Store)
+  isSandbox?: boolean;
   storeTransactionId?: string;
   storeOriginalTransactionId?: string;
   storeProductId?: string;

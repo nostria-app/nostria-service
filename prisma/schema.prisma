@@ -104,7 +104,8 @@ model Payment {
   created      BigInt
   modified     BigInt
   /// App Store / Play Store transaction id (unique for idempotency)
-  storeTransactionId String? @unique
+  storeTransactionId String?
+  isSandbox Boolean @default(false)
   storeOriginalTransactionId String?
   storeProductId String?
 
@@ -113,6 +114,7 @@ model Payment {
   @@index([isPaid])
   @@index([expires])
   @@index([purpose])
+  @@unique([storeTransactionId, isSandbox])
   @@index([storeOriginalTransactionId])
   @@map("payments")
 }

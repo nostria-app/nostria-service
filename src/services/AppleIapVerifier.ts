@@ -7,7 +7,7 @@ export interface AppleTransactionInfo {
   bundleId?: string;
   purchaseDateMs: number;
   expiresDateMs?: number;
-  environment: 'Sandbox' | 'Production' | string;
+  environment: 'Sandbox' | 'Production';
   type?: string;
   revocationDateMs?: number;
   raw: Record<string, unknown>;
@@ -162,7 +162,7 @@ export class AppleIapVerifier {
           logger.warn(
             `App Store Server API lookup failed, falling back to local JWS decode: ${message}`
           );
-          return this.toTransactionInfo(decoded);
+          return this.toTransactionInfo({ ...decoded, environment: 'Sandbox' });
         }
         throw new Error(`App Store Server API verification failed: ${message}`);
       }
@@ -170,7 +170,7 @@ export class AppleIapVerifier {
 
     if (this.allowUnverifiedDecode) {
       logger.warn('APPLE_IAP_ALLOW_UNVERIFIED_DECODE is enabled — not for production');
-      return this.toTransactionInfo(decoded);
+      return this.toTransactionInfo({ ...decoded, environment: 'Sandbox' });
     }
 
     throw new Error(
@@ -210,6 +210,11 @@ export class AppleIapVerifier {
       throw new Error(`Bundle id mismatch: expected ${this.bundleId}, got ${bundleId}`);
     }
 
+    const environment = payload.environment;
+    if (environment !== 'Production' && environment !== 'Sandbox') {
+      throw new Error('Unknown App Store environment');
+    }
+
     return {
       transactionId,
       originalTransactionId,
@@ -217,7 +222,7 @@ export class AppleIapVerifier {
       bundleId,
       purchaseDateMs,
       expiresDateMs,
-      environment: String(payload.environment || 'Unknown'),
+      environment,
       type: payload.type ? String(payload.type) : undefined,
       revocationDateMs: payload.revocationDate ? Number(payload.revocationDate) : undefined,
       raw: payload,
@@ -286,10 +291,13 @@ export class AppleIapVerifier {
         }
 
         if (response.status === 401) {
-          throw new Error(
+          // Apple can deny production API access before release. In auto mode
+          // still require an independently verified transaction from the sandbox.
+          lastError = new Error(
             'App Store Server API rejected the credentials (401). Verify APPLE_IAP_ISSUER_ID, ' +
               'APPLE_IAP_KEY_ID and APPLE_IAP_PRIVATE_KEY, and that the key has In-App Purchase access.'
           );
+          continue;
         }
 
         if (!response.ok) {
@@ -313,9 +321,6 @@ export class AppleIapVerifier {
         return info;
       } catch (error) {
         lastError = error instanceof Error ? error : new Error(String(error));
-        if (lastError.message.includes('(401)')) {
-          throw lastError;
-        }
       }
     }
 

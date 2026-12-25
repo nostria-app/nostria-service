@@ -35,6 +35,7 @@ export interface VerifyStorePurchaseInput {
 export interface VerifyStorePurchaseResult {
   success: true;
   alreadyProcessed: boolean;
+  isSandbox: boolean;
   paymentId: string;
   account: Account;
   store: StoreName;
@@ -60,6 +61,7 @@ function appleAccountToken(pubkey: string): string {
 }
 
 interface StoreTransaction {
+  isSandbox?: boolean;
   store: StoreName;
   transactionId: string;
   originalTransactionId: string;
@@ -85,6 +87,7 @@ export class StorePurchaseService {
       throw new StorePurchaseError(400, 'purchaseToken is required');
     }
 
+    let isSandbox = false;
     let productId: string;
     let transactionId: string;
     let originalTransactionId: string;
@@ -101,6 +104,7 @@ export class StorePurchaseService {
       }
 
       const verified = await appleIapVerifier.verify(token, input.productId);
+      isSandbox = verified.environment === 'Sandbox';
       appAccountToken = String(verified.raw.appAccountToken || '').toLowerCase();
       productId = verified.productId;
       transactionId = verified.transactionId;
@@ -134,7 +138,7 @@ export class StorePurchaseService {
     }
 
     return RepositoryFactory.withStoreTransaction(originalTransactionId, async (accounts, payments) => {
-      const previous = await payments.getLatestByStoreOriginalTransactionId(originalTransactionId);
+      const previous = await payments.getLatestByStoreOriginalTransactionId(originalTransactionId, isSandbox);
       if (previous && (previous.pubkey !== pubkey || previous.paymentType !== input.store)) {
         throw new StorePurchaseError(409, 'Subscription belongs to another account');
       }
@@ -143,8 +147,9 @@ export class StorePurchaseService {
           appAccountToken !== appleAccountToken(pubkey)) {
         throw new StorePurchaseError(409, 'App Store purchase does not match this account');
       }
+      await accounts.lockForStorePurchase(pubkey);
       return this.activate(accounts, payments, pubkey, {
-        store: input.store, productId, transactionId, originalTransactionId, purchaseDateMs, expiresDateMs,
+        store: input.store, isSandbox, productId, transactionId, originalTransactionId, purchaseDateMs, expiresDateMs,
       }, input.username);
     });
   }
@@ -156,7 +161,8 @@ export class StorePurchaseService {
     transaction: StoreTransaction,
     username?: string | null
   ): Promise<VerifyStorePurchaseResult> {
-    const { store, productId, transactionId, originalTransactionId, purchaseDateMs, expiresDateMs } = transaction;
+    const { store, productId, transactionId, originalTransactionId, purchaseDateMs, expiresDateMs,
+      isSandbox = false } = transaction;
     const catalogProduct = getStoreProduct(productId);
     if (!catalogProduct) {
       throw new StorePurchaseError(400, 'Unknown store product');
@@ -171,7 +177,7 @@ export class StorePurchaseService {
     }
 
     // Idempotency: if this store transaction was already applied, return success
-    const existingPayment = await payments.getByStoreTransactionId(transactionId);
+    const existingPayment = await payments.getByStoreTransactionId(transactionId, isSandbox);
     if (existingPayment) {
       if (existingPayment.pubkey !== pubkey || existingPayment.paymentType !== store) {
         throw new StorePurchaseError(
@@ -183,12 +189,16 @@ export class StorePurchaseService {
       let account = await accounts.getByPubkey(pubkey);
       // Older releases could persist a paid row before username validation failed.
       // Restore only the period Apple still verifies, never add another billing cycle.
-      if (store === 'app-store' && expiresDateMs && (!account?.expires || account.expires <= now())) {
+      if (store === 'app-store' && expiresDateMs &&
+          (!account || account.tier === 'free' || (account.expires && account.expires <= now()) ||
+            (!isSandbox && account.subscription?.isSandbox))) {
         account = await this.applySubscriptionToAccount(accounts, {
           pubkey,
           tier: catalogProduct.tier,
           billingCycle: catalogProduct.billingCycle,
           priceCents: existingPayment.priceCents,
+          isSandbox,
+          transactionId,
           expiresDateMs,
         });
       }
@@ -199,6 +209,7 @@ export class StorePurchaseService {
       return {
         success: true,
         alreadyProcessed: true,
+        isSandbox,
         paymentId: existingPayment.id,
         account,
         store,
@@ -209,7 +220,7 @@ export class StorePurchaseService {
 
     const tier = catalogProduct.tier;
     const billingCycle = catalogProduct.billingCycle;
-    const priceCents = resolvePriceCents(catalogProduct, store);
+    const priceCents = isSandbox ? 0 : resolvePriceCents(catalogProduct, store);
     const tierDetails = config.tiers[tier];
     if (!tierDetails) {
       throw new StorePurchaseError(500, `Tier config missing for ${tier}`);
@@ -230,11 +241,12 @@ export class StorePurchaseService {
       billingCycle,
       priceCents,
       pubkey,
-      isPaid: true,
-      paid: purchaseDateMs || ts,
+      isSandbox,
+      isPaid: !isSandbox,
+      paid: isSandbox ? undefined : purchaseDateMs || ts,
       applied: ts,
       expires: expiresDateMs ?? ts,
-      created: ts,
+      created: isSandbox ? purchaseDateMs : ts,
       modified: ts,
       storeTransactionId: transactionId,
       storeOriginalTransactionId: originalTransactionId,
@@ -248,18 +260,21 @@ export class StorePurchaseService {
       tier,
       billingCycle,
       priceCents,
+      isSandbox,
+      transactionId,
       expiresDateMs,
       username,
     });
 
     logger.info(
-      `Store purchase activated: store=${store} product=${productId} ` +
+      `Store purchase verified: store=${store} sandbox=${isSandbox} product=${productId} ` +
         `tx=${transactionId} pubkey=${pubkey.substring(0, 16)}... tier=${tier}`
     );
 
     return {
       success: true,
       alreadyProcessed: false,
+      isSandbox,
       paymentId,
       account,
       store,
@@ -272,7 +287,9 @@ export class StorePurchaseService {
     transaction: StoreTransaction & { revoked?: boolean }
   ): Promise<StoreRenewalResult> {
     return RepositoryFactory.withStoreTransaction(transaction.originalTransactionId, async (accounts, payments) => {
-      const previous = await payments.getLatestByStoreOriginalTransactionId(transaction.originalTransactionId);
+      const previous = await payments.getLatestByStoreOriginalTransactionId(
+        transaction.originalTransactionId, transaction.isSandbox
+      );
       if (!previous || previous.paymentType !== transaction.store) {
         return { handled: false, reason: 'No prior payment for this original transaction id' };
       }
@@ -280,10 +297,13 @@ export class StorePurchaseService {
       if (transaction.appAccountToken && transaction.appAccountToken.toLowerCase() !== appleAccountToken(pubkey)) {
         return { handled: false, reason: 'Subscription account mismatch' };
       }
+      await accounts.lockForStorePurchase(pubkey);
       if (transaction.revoked) {
         const account = await accounts.getByPubkey(pubkey);
         // A delayed refund or expiry must not cancel a newer or independently extended plan.
         if (previous.storeTransactionId !== transaction.transactionId || !account?.expires ||
+            !!account.subscription?.isSandbox !== !!transaction.isSandbox ||
+            (account.subscription?.storeTransactionId && account.subscription.storeTransactionId !== transaction.transactionId) ||
             account.expires !== transaction.expiresDateMs || account.expires <= now()) {
           return { handled: true, action: 'already-processed' };
         }
@@ -291,7 +311,7 @@ export class StorePurchaseService {
         await accounts.update({ ...account, expires: ts, modified: ts });
         return { handled: true, pubkey, action: 'revoked' };
       }
-      if (!getStoreProduct(transaction.productId) || transaction.purchaseDateMs < (previous.paid ?? 0)) {
+      if (!getStoreProduct(transaction.productId) || transaction.purchaseDateMs < (previous.paid ?? previous.created)) {
         return { handled: false, reason: 'Unknown or superseded product' };
       }
       const result = await this.activate(accounts, payments, pubkey, transaction);
@@ -307,11 +327,24 @@ export class StorePurchaseService {
     tier: Tier;
     billingCycle: BillingCycle;
     priceCents: number;
+    isSandbox: boolean;
+    transactionId: string;
     expiresDateMs?: number;
     username?: string | null;
   }): Promise<Account> {
-    const { pubkey, tier, billingCycle, priceCents, expiresDateMs } = params;
+    const { pubkey, tier, billingCycle, priceCents, expiresDateMs, isSandbox, transactionId } = params;
     const ts = now();
+    const existing = await accounts.getByPubkey(pubkey);
+    const wasSandbox = !!existing?.subscription?.isSandbox;
+    if (existing && existing.tier !== 'free') {
+      // A test purchase may be finished and recorded while the real plan stays in effect.
+      if (isSandbox && !wasSandbox && (!existing.expires || existing.expires > ts)) {
+        return existing;
+      }
+      if (isSandbox === wasSandbox && expiresDateMs && (existing.expires ?? 0) > expiresDateMs) {
+        return existing;
+      }
+    }
     const tierDetails = config.tiers[tier];
 
     let username: string | undefined;
@@ -329,6 +362,8 @@ export class StorePurchaseService {
     }
 
     const subscription: AccountSubscription = {
+      isSandbox,
+      storeTransactionId: transactionId,
       tier,
       billingCycle,
       price: {
@@ -338,13 +373,8 @@ export class StorePurchaseService {
       entitlements: tierDetails.entitlements,
     };
 
-    const existing = await accounts.getByPubkey(pubkey);
-
-    const newExpiry = expiresDateMs ?? extendExpiry(existing?.expires, billingCycle);
+    const newExpiry = expiresDateMs ?? extendExpiry(wasSandbox ? undefined : existing?.expires, billingCycle);
     if (existing) {
-      if (expiresDateMs && (existing.expires ?? 0) > expiresDateMs) {
-        return existing;
-      }
       return accounts.update({
         ...existing,
         tier,

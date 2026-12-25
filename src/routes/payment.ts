@@ -25,7 +25,13 @@ const paymentRateLimit = createRateLimit(
 
 const router = express.Router();
 
-type PaymentStatus = 'pending' | 'expired' | 'paid';
+type PaymentStatus = 'pending' | 'expired' | 'paid' | 'sandbox';
+
+function paymentStatus(payment: Payment): PaymentStatus {
+  if (payment.isSandbox) return 'sandbox';
+  if (payment.isPaid) return 'paid';
+  return payment.expires < now() ? 'expired' : 'pending';
+}
 
 /**
  * @openapi
@@ -113,6 +119,8 @@ interface CreatePaymentRequest {
  *         pubkey:
  *           type: string
  *           description: User's public key in hex format
+ *         isSandbox:
+ *           type: boolean
  *         isPaid:
  *           type: boolean
  *           description: Whether the payment has been completed
@@ -127,7 +135,7 @@ interface CreatePaymentRequest {
  *           description: Payment expiry timestamp
  *         status:
  *           type: string
- *           enum: [pending, expired, paid]
+ *           enum: [pending, expired, paid, sandbox]
  *           description: Calculated payment status
  *         created:
  *           type: number
@@ -139,6 +147,7 @@ interface CreatePaymentRequest {
  *           description: Last modification timestamp
  */
 interface PaymentDto {
+  isSandbox?: boolean;
   id: string;
   type: 'payment';
   paymentType: 'ln' | 'app-store' | 'play-store';
@@ -177,6 +186,7 @@ const toPaymentDto = (payment: Payment, status: PaymentStatus): PaymentDto => ({
   billingCycle: payment.billingCycle,
   priceCents: payment.priceCents,
   pubkey: payment.pubkey,
+  isSandbox: payment.isSandbox,
   isPaid: payment.isPaid,
   paid: payment.paid,
   expires: payment.expires,
@@ -360,6 +370,10 @@ router.get('/:pubkey/:paymentId', paymentRateLimit, async (req: GetPaymentReques
       return res.status(404).json({ error: 'Payment Record not found' });
     }
 
+    if (payment.isSandbox) {
+      return res.json(toPaymentDto(payment, 'sandbox'));
+    }
+
     // Check if already marked as paid
     if (payment.isPaid) {
       if ((payment.purpose || 'subscription') === 'grok_topup' && !payment.applied) {
@@ -469,17 +483,7 @@ router.get('/', requireAdminAuth, async (req: NIP98AuthenticatedRequest, res: Re
 
     // Convert payments to DTOs with status calculation
     const paymentDtos = payments.map(payment => {
-      let status: PaymentStatus;
-      
-      if (payment.isPaid) {
-        status = 'paid';
-      } else if (payment.expires < now()) {
-        status = 'expired';
-      } else {
-        status = 'pending';
-      }
-
-      return toPaymentDto(payment, status);
+      return toPaymentDto(payment, paymentStatus(payment));
     });
 
     logger.info(`Retrieved ${paymentDtos.length} payments for authenticated user ${req.authenticatedPubkey?.substring(0, 16)}...`);
@@ -526,7 +530,7 @@ const authUser = [authRateLimit, requireNIP98Auth];
  *           description: Amount paid in satoshis
  *         status:
  *           type: string
- *           enum: [pending, expired, paid]
+ *           enum: [pending, expired, paid, sandbox]
  *           description: Payment status
  *         paid:
  *           type: number
@@ -618,17 +622,7 @@ router.get('/history', authUser, async (req: NIP98AuthenticatedRequest, res: Res
 
     // Convert payments to history DTOs with status calculation
     const paymentHistory = payments.map((payment: Payment) => {
-      let status: PaymentStatus;
-      
-      if (payment.isPaid) {
-        status = 'paid';
-      } else if (payment.expires < now()) {
-        status = 'expired';
-      } else {
-        status = 'pending';
-      }
-
-      return toPaymentHistoryItemDto(payment, status);
+      return toPaymentHistoryItemDto(payment, paymentStatus(payment));
     });
 
     logger.info(`Retrieved ${paymentHistory.length} payment history items for user ${pubkey.substring(0, 16)}...`);

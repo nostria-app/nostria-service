@@ -70,6 +70,13 @@ class PrismaAccountRepository extends PrismaBaseRepository {
     }
   }
 
+  // Lock the account across different purchase chains before checking plan precedence.
+  async lockForStorePurchase(pubkey: string): Promise<void> {
+    // Serialize first purchases too, when there is no account row to lock yet.
+    await this.prisma.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${pubkey}, 1))`;
+    await this.prisma.$queryRaw`SELECT 1 FROM "accounts" WHERE "pubkey" = ${pubkey} FOR UPDATE`;
+  }
+
   async getByPubkey(pubkey: string): Promise<Account | null> {
     try {
       const result = await this.prisma.account.findUnique({
@@ -193,13 +200,12 @@ class PrismaAccountRepository extends PrismaBaseRepository {
       };
 
       for (const account of accounts) {
-        const tier = account.tier || 'unknown';
+        const subscription = account.subscription as AccountSubscription | null;
+        const tier = subscription?.isSandbox ? 'free' : account.tier || 'unknown';
         const expires = account.expires ? Number(account.expires) : undefined;
         const created = Number(account.created);
         const lastLoginDate = account.lastLoginDate ? Number(account.lastLoginDate) : undefined;
-        const billingCycle = typeof account.subscription === 'object' && account.subscription && 'billingCycle' in account.subscription
-          ? String((account.subscription as { billingCycle?: unknown }).billingCycle || 'unknown')
-          : 'unknown';
+        const billingCycle = subscription?.isSandbox ? 'unknown' : subscription?.billingCycle || 'unknown';
         const isPaidTier = tier !== 'free';
         const isActiveSubscription = isPaidTier && (!expires || expires > ts);
         const isExpiredSubscription = isPaidTier && Boolean(expires && expires <= ts);

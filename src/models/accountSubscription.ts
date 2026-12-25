@@ -4,6 +4,8 @@ import { now } from "../helpers/now";
 
 export interface AccountSubscription {
   tier: Tier;
+  isSandbox?: boolean;
+  storeTransactionId?: string;
   expiryDate?: number;
   billingCycle?: BillingCycle;
   price?: Price;

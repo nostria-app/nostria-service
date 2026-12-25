@@ -22,6 +22,7 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
       billingCycle: prismaPayment.billingCycle,
       priceCents: prismaPayment.priceCents,
       creditNanosUsd: prismaPayment.creditNanosUsd ? Number(prismaPayment.creditNanosUsd) : undefined,
+      isSandbox: prismaPayment.isSandbox,
       isPaid: prismaPayment.isPaid,
       paid: prismaPayment.paid ? Number(prismaPayment.paid) : undefined,
       applied: prismaPayment.applied ? Number(prismaPayment.applied) : undefined,
@@ -48,6 +49,7 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
         billingCycle: payment.billingCycle,
         priceCents: payment.priceCents,
         creditNanosUsd: payment.creditNanosUsd ? BigInt(payment.creditNanosUsd) : null,
+        isSandbox: payment.isSandbox,
         isPaid: payment.isPaid,
         paid: payment.paid ? BigInt(payment.paid) : null,
         applied: payment.applied ? BigInt(payment.applied) : null,
@@ -83,6 +85,7 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
         billingCycle: payment.billingCycle,
         priceCents: payment.priceCents,
         creditNanosUsd: payment.creditNanosUsd ? BigInt(payment.creditNanosUsd) : null,
+        isSandbox: payment.isSandbox,
         isPaid: payment.isPaid,
         paid: payment.paid ? BigInt(payment.paid) : null,
         applied: payment.applied ? BigInt(payment.applied) : null,
@@ -121,10 +124,10 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
     }
   }
 
-  async getByStoreTransactionId(storeTransactionId: string): Promise<Payment | null> {
+  async getByStoreTransactionId(storeTransactionId: string, isSandbox = false): Promise<Payment | null> {
     try {
       const result = await this.prisma.payment.findUnique({
-        where: { storeTransactionId },
+        where: { storeTransactionId_isSandbox: { storeTransactionId, isSandbox } },
       });
 
       return result ? this.transformPrismaPaymentToPayment(result) : null;
@@ -135,11 +138,12 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
   }
 
   async getLatestByStoreOriginalTransactionId(
-    storeOriginalTransactionId: string
+    storeOriginalTransactionId: string,
+    isSandbox = false
   ): Promise<Payment | null> {
     try {
       const result = await this.prisma.payment.findFirst({
-        where: { storeOriginalTransactionId },
+        where: { storeOriginalTransactionId, isSandbox },
         orderBy: [{ paid: 'desc' }, { created: 'desc' }],
       });
 
@@ -183,6 +187,7 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
     try {
       const results = await this.prisma.payment.findMany({
         where: {
+          isSandbox: false,
           isPaid: true,
           purpose: 'subscription',
           tier: {
@@ -212,6 +217,7 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
       const ninetyDaysAgo = ts - (90 * 24 * 60 * 60 * 1000);
       const payments = await this.prisma.payment.findMany({
         where: {
+          isSandbox: false,
           isPaid: true,
           purpose: 'subscription',
           tier: {
@@ -314,7 +320,7 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
   async getUnpaidPayments(limit: number = 100): Promise<Payment[]> {
     try {
       const results = await this.prisma.payment.findMany({
-        where: { isPaid: false },
+        where: { isPaid: false, isSandbox: false },
         orderBy: { created: 'asc' },
         take: limit
       });
@@ -333,7 +339,8 @@ class PrismaPaymentRepository extends PrismaBaseRepository {
           expires: {
             lt: BigInt(now())
           },
-          isPaid: false
+          isPaid: false,
+          isSandbox: false
         }
       });
 

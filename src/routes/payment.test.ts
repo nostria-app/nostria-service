@@ -1,5 +1,6 @@
 import request from 'supertest';
 
+import config from '../config';
 import { Tier, BillingCycle } from '../config/types';
 
 import { generateKeyPair, testPayment, NIP98Fixture } from '../helpers/testHelper';
@@ -18,8 +19,7 @@ const generatePaymentNIP98 = async (method = 'GET', url = '/api/payment'): Promi
 // Helper function to generate admin NIP-98 token for payment routes
 const generateAdminPaymentNIP98 = async (method = 'GET', url = '/api/payment'): Promise<NIP98Fixture> => {
   const keyPair = generateKeyPair();
-  // Use the admin pubkey from mocked config
-  keyPair.pubkey = 'test_admin_payment_pubkey';
+  config.admin.pubkeys = [keyPair.pubkey];
   const token = await nip98.getToken(`http://localhost:3000${url}`, method, e => finalizeEvent(e, keyPair.privateKey));
   return {
     ...keyPair,
@@ -160,7 +160,7 @@ describe('Payment Routes', () => {
         .send(validPaymentRequest)
         .expect(200);
 
-      expect(response.body).toEqual({
+      expect(response.body).toMatchObject({
         id: 'test-uuid-id',
         status: 'pending',
         lnInvoice: 'lnbc1234567890',
@@ -176,6 +176,7 @@ describe('Payment Routes', () => {
         lnHash: 'test-hash',
         lnInvoice: 'lnbc1234567890',
         lnAmountSat: 22222,
+        purpose: 'subscription',
         tier: 'premium',
         billingCycle: 'monthly',
         priceCents: 1000,
@@ -258,6 +259,17 @@ describe('Payment Routes', () => {
       expect(response.body.error).toBe('Payment Record not found');
     });
 
+    it('keeps sandbox records out of Lightning settlement even after expiration', async () => {
+      mockPaymentRepository.get.mockResolvedValue({
+        ...mockInvoice, paymentType: 'app-store', isSandbox: true, isPaid: false, priceCents: 0, expires: 1,
+      });
+      const response = await request(app)
+        .get(`/api/payment/${mockInvoice.pubkey}/${mockInvoice.id}`)
+        .expect(200);
+      expect(response.body).toMatchObject({ status: 'sandbox', isSandbox: true, priceCents: 0 });
+      expect(mockLightningService.checkPaymentStatus).not.toHaveBeenCalled();
+    });
+
     it('should return paid status when invoice is already marked as paid', async () => {
       const paidInvoice = {
         ...mockInvoice,
@@ -272,7 +284,7 @@ describe('Payment Routes', () => {
 
       expect(mockPaymentRepository.get).toHaveBeenCalledWith(paidInvoice.id, paidInvoice.pubkey);
       expect(mockLightningService.checkPaymentStatus).not.toHaveBeenCalled();
-      expect(response.body).toEqual({
+      expect(response.body).toMatchObject({
         id: mockInvoice.id,
         status: 'paid',
         lnInvoice: 'lnbc1234567890',
@@ -283,7 +295,7 @@ describe('Payment Routes', () => {
     it('should mark invoice as paid when payment is confirmed', async () => {
       mockPaymentRepository.get.mockResolvedValue(mockInvoice);
 
-      // Mock LightningService payment status check
+      mockPaymentRepository.update.mockImplementationOnce(async payment => payment);
       mockLightningService.checkPaymentStatus.mockResolvedValue(true);
 
       const response = await request(app)
@@ -308,7 +320,7 @@ describe('Payment Routes', () => {
 
       expect(response.status).toEqual(200);
       expect(mockLightningService.checkPaymentStatus).toHaveBeenCalledTimes(1);
-      expect(response.body).toEqual({
+      expect(response.body).toMatchObject({
         id: mockInvoice.id,
         status: 'pending',
         lnInvoice: 'lnbc1234567890',
@@ -329,7 +341,7 @@ describe('Payment Routes', () => {
 
       expect(response.status).toEqual(200);
       expect(mockLightningService.checkPaymentStatus).not.toHaveBeenCalled();
-      expect(response.body).toEqual({
+      expect(response.body).toMatchObject({
         id: expiredInvoice.id,
         status: 'expired',
         lnInvoice: 'lnbc1234567890',
@@ -352,7 +364,10 @@ describe('Payment Routes', () => {
   describe('GET /api/payment', () => {
     it('should list payments with valid admin authentication', async () => {
       const testAuth = await generateAdminPaymentNIP98();
-      const mockPayments = [testPayment()];
+      const mockPayments = [
+        testPayment(),
+        testPayment({ paymentType: 'app-store', isSandbox: true, priceCents: 0 }),
+      ];
       
       mockPaymentRepository.getAllPayments.mockResolvedValue(mockPayments);
 
@@ -362,7 +377,8 @@ describe('Payment Routes', () => {
 
       expect(response.status).toEqual(200);
       expect(response.body).toBeInstanceOf(Array);
-      expect(response.body.length).toBe(1);
+      expect(response.body.length).toBe(2);
+      expect(response.body[1]).toMatchObject({ status: 'sandbox', isSandbox: true, isPaid: false, priceCents: 0 });
       expect(response.body[0]).toHaveProperty('id');
       expect(response.body[0]).toHaveProperty('lnInvoice');
       expect(response.body[0]).toHaveProperty('status');

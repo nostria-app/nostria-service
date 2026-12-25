@@ -117,12 +117,16 @@ interface PublicAccountDto {
  *           format: timestamp
  *           nullable: true
  *           description: Subscription expiry date
+ *         isSandbox:
+ *           type: boolean
+ *           description: Test subscription verified in the Apple sandbox
  *         tier:
  *           $ref: '#/components/schemas/Tier'
  *         entitlements:
  *           $ref: '#/components/schemas/Entitlements'
 */
 interface AccountDto {
+  isSandbox?: boolean;
   pubkey: string;
   username?: string;
   signupDate: number;
@@ -167,6 +171,9 @@ interface AccountDto {
  *         subscription:
  *           type: object
  *           description: Account subscription details
+ *           properties:
+ *             isSandbox:
+ *               type: boolean
  *         expires:
  *           type: number
  *           format: timestamp
@@ -287,6 +294,7 @@ const toAccountDto = ({ pubkey, username, created, tier, expires, subscription, 
   lastLoginDate,
   tier,
   expires,
+  isSandbox: subscription?.isSandbox,
   entitlements: expires && expires <= now() ? DEFAULT_SUBSCRIPTION.entitlements : subscription?.entitlements,
 });
 
@@ -692,7 +700,8 @@ router.post('/renew', authUser, async (req: RenewSubscriptionRequest, res: Renew
     }
 
     // Calculate new expiry date (extends if not expired, otherwise starts fresh)
-    const newExpiry = extendExpiry(account.expires, payment.billingCycle as BillingCycle);
+    const wasSandbox = account.subscription?.isSandbox;
+    const newExpiry = extendExpiry(wasSandbox ? undefined : account.expires, payment.billingCycle as BillingCycle);
 
     // Build new subscription
     const subscription: AccountSubscription = {
@@ -715,7 +724,7 @@ router.post('/renew', authUser, async (req: RenewSubscriptionRequest, res: Renew
     };
 
     const paymentTier = payment.tier as Tier;
-    const currentTier = account.tier as Tier;
+    const currentTier = wasSandbox ? 'free' : account.tier as Tier;
     const newTier: Tier = tierPriority[paymentTier] >= tierPriority[currentTier]
       ? paymentTier
       : currentTier;
@@ -774,6 +783,9 @@ router.post('/renew', authUser, async (req: RenewSubscriptionRequest, res: Renew
  *       properties:
  *         success:
  *           type: boolean
+ *         isSandbox:
+ *           type: boolean
+ *           description: Verified transaction environment, independent of the effective account plan
  *         alreadyProcessed:
  *           type: boolean
  *         paymentId:
@@ -860,6 +872,7 @@ router.post(
       return res.status(200).json({
         success: true,
         alreadyProcessed: result.alreadyProcessed,
+        isSandbox: result.isSandbox,
         paymentId: result.paymentId,
         store: result.store,
         productId: result.productId,
@@ -889,6 +902,8 @@ router.post(
  *         paymentId:
  *           type: string
  *           description: Payment ID associated with this subscription event
+ *         isSandbox:
+ *           type: boolean
  *         tier:
  *           type: string
  *           enum: [free, basic, premium, premium_plus]
@@ -909,6 +924,7 @@ router.post(
  *           description: When the subscription was purchased/renewed
  */
 interface SubscriptionHistoryItemDto {
+  isSandbox?: boolean;
   paymentId: string;
   tier: Tier;
   billingCycle: string;
@@ -925,7 +941,7 @@ interface SubscriptionHistoryItemDto {
  *     summary: Get authenticated user's subscription history
  *     description: |
  *       Retrieve the subscription purchase/renewal history for the authenticated user.
- *       Returns only completed (paid) subscription transactions.
+ *       Includes verified test subscriptions marked isSandbox.
  *       Requires NIP-98 authentication.
  *     tags:
  *       - Account
@@ -969,19 +985,20 @@ router.get('/subscription-history', authUser, async (req: NIP98AuthenticatedRequ
 
     const limit = Math.min(parseInt(req.query.limit as string) || 50, 100);
 
-    // Get all paid payments for this user (these represent subscription events)
+    // Include verified sandbox events in personal history, separate from sales.
     const payments = await paymentRepository.getPaymentsByPubkey(pubkey, limit);
 
-    // Filter to only paid payments and transform to subscription history items
     const subscriptionHistory: SubscriptionHistoryItemDto[] = payments
-      .filter((payment: any) => (payment.purpose || 'subscription') === 'subscription' && payment.isPaid && payment.paid)
-      .map((payment: any) => ({
+      .filter(payment => (payment.purpose || 'subscription') === 'subscription' &&
+        (payment.isSandbox || (payment.isPaid && payment.paid)))
+      .map(payment => ({
+        isSandbox: payment.isSandbox,
         paymentId: payment.id,
         tier: payment.tier as Tier,
         billingCycle: payment.billingCycle,
         priceCents: payment.priceCents,
         amountSats: payment.lnAmountSat,
-        purchaseDate: payment.paid,
+        purchaseDate: payment.paid ?? payment.created,
       }));
 
     logger.info(`Retrieved ${subscriptionHistory.length} subscription history items for user ${pubkey.substring(0, 16)}...`);
@@ -1489,6 +1506,10 @@ router.post('/:pubkey/extend', requireAdminAuth, async (req: NIP98AuthenticatedR
     const account = await accountRepository.getByPubkey(pubkey);
     if (!account) {
       return res.status(404).json({ error: 'Account not found' });
+    }
+
+    if (account.subscription?.isSandbox) {
+      return res.status(400).json({ error: 'Test subscriptions follow the App Store expiry' });
     }
 
     // Only extend paid tiers

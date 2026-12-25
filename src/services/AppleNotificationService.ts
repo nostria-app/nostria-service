@@ -85,6 +85,7 @@ export class AppleNotificationService {
 
     // The envelope is an untrusted lookup hint. Only Apple's API can authorize a change.
     const tx = await appleIapVerifier.getTransaction(transactionId);
+    base.environment = tx.environment;
     const revoked = !!tx.revocationDateMs;
     if (tx.raw.isUpgraded === true || (!revoked && (!tx.expiresDateMs || tx.expiresDateMs <= Date.now()))) {
       return { ...base, handled: true, action: 'ignored' };
@@ -94,6 +95,7 @@ export class AppleNotificationService {
     }
     const result = await storePurchaseService.applyStoreRenewal({
       store: 'app-store',
+      isSandbox: tx.environment === 'Sandbox',
       transactionId: tx.transactionId,
       originalTransactionId: tx.originalTransactionId,
       productId: tx.productId,

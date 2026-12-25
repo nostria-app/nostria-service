@@ -625,7 +625,7 @@ class NostrZapService {
     
     if (account) {
       // If user has an existing subscription that hasn't expired, extend it
-      if (account.expires && account.expires > currentTime) {
+      if (!account.subscription?.isSandbox && account.expires && account.expires > currentTime) {
         newExpiryDate = account.expires + durationMs;
         logger.info(
           `Extending existing subscription for ${pubkey} from ${account.expires} to ${newExpiryDate}`
