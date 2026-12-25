@@ -9,6 +9,8 @@ export interface StoreProductDefinition {
   billingCycle: BillingCycle;
   /** Fallback price when store does not report one */
   priceCents: number;
+  /** US App Store base price when it differs from the service tier. */
+  applePriceCents?: number;
   /** One-time non-subscription SKUs (e.g. username) */
   kind: 'subscription' | 'one_time';
 }
@@ -18,7 +20,7 @@ export interface StoreProductDefinition {
  * Angular InAppPurchaseService catalog in the nostria client.
  */
 export const STORE_PRODUCTS: StoreProductDefinition[] = [
-  { productId: 'nostria_basic_monthly', tier: 'basic', billingCycle: 'monthly', priceCents: 500, kind: 'subscription' },
+  { productId: 'nostria_basic_monthly', tier: 'basic', billingCycle: 'monthly', priceCents: 500, applePriceCents: 499, kind: 'subscription' },
   { productId: 'nostria_basic_quarterly', tier: 'basic', billingCycle: 'quarterly', priceCents: 1500, kind: 'subscription' },
   { productId: 'nostria_basic_yearly', tier: 'basic', billingCycle: 'yearly', priceCents: 4800, kind: 'subscription' },
   {
@@ -47,6 +49,7 @@ export const STORE_PRODUCTS: StoreProductDefinition[] = [
     tier: 'premium_plus',
     billingCycle: 'monthly',
     priceCents: 4500,
+    applePriceCents: 4499,
     kind: 'subscription',
   },
   {
@@ -78,11 +81,15 @@ export function getStoreProduct(productId: string): StoreProductDefinition | und
 }
 
 export function resolvePriceCents(
-  product: StoreProductDefinition
+  product: StoreProductDefinition,
+  store: StoreName
 ): number {
+  if (store === 'app-store' && product.applePriceCents !== undefined) {
+    return product.applePriceCents;
+  }
   const fromConfig =
     config.tiers[product.tier]?.pricing?.[product.billingCycle]?.priceCents;
-  // Prefer App Store listed price for monthly premium first-release SKU
+  // Preserve the original monthly Premium price on both stores.
   if (product.productId === 'nostria_premium_monthly') {
     return product.priceCents;
   }

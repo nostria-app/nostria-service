@@ -209,7 +209,7 @@ export class StorePurchaseService {
 
     const tier = catalogProduct.tier;
     const billingCycle = catalogProduct.billingCycle;
-    const priceCents = resolvePriceCents(catalogProduct);
+    const priceCents = resolvePriceCents(catalogProduct, store);
     const tierDetails = config.tiers[tier];
     if (!tierDetails) {
       throw new StorePurchaseError(500, `Tier config missing for ${tier}`);
