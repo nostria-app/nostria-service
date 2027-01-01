@@ -15,18 +15,17 @@ const requireNIP98Auth = async (req: Request, res: Response, next?: NextFunction
     const host = process.env.NODE_ENV === 'test' ? 'localhost:3000' : req.get('host');
     const url = `${req.protocol}://${host}${req.originalUrl}`;
 
-    let valid = false;
     let pubkey: string | null = null;
 
     try {
       const token = authHeader.replace('Nostr ', '');
 
-      valid = await nip98.validateToken(token, url, req.method);
-
-      // Extract pubkey from the token
-      if (valid) {
-        const unpackedEvent = await nip98.unpackEventFromToken(token)
-        pubkey = unpackedEvent.pubkey
+      const event = await nip98.unpackEventFromToken(token);
+      // nostr-tools 2.13 checks age only. Apply the NIP-98 window in both directions.
+      const now = Math.floor(Date.now() / 1000);
+      const inWindow = Number.isSafeInteger(event.created_at) && Math.abs(now - event.created_at) < 60;
+      if (inWindow && await nip98.validateEvent(event, url, req.method)) {
+        pubkey = event.pubkey;
       }
     } catch (validationError: any) {
       logger.warn(`NIP-98 validation error: ${validationError.message}`);
@@ -34,7 +33,7 @@ const requireNIP98Auth = async (req: Request, res: Response, next?: NextFunction
       return;
     }
 
-    if (!valid || !pubkey) {
+    if (!pubkey) {
       res.status(401).json({ error: 'Invalid NIP98 authorization token' });
       return;
     }

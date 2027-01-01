@@ -48,6 +48,52 @@ describe('NIP98 Authentication Middleware', () => {
     expect(nextFunction).not.toHaveBeenCalled();
   });
 
+  test.each([
+    ['POST', '/api/account'],
+    ['GET', '/api/account?limit=1'],
+  ])('rejects a fresh token signed for a different request (%s %s)', async (method, url) => {
+    const { token } = await generateNIP98(method, url);
+    mockRequest.headers = { authorization: `Nostr ${token}` };
+
+    await requireNIP98Auth(mockRequest as Request, mockResponse as Response, nextFunction);
+
+    expect(mockResponse.status).toHaveBeenCalledWith(401);
+    expect(nextFunction).not.toHaveBeenCalled();
+  });
+
+  describe('NIP-98 clock skew', () => {
+    beforeEach(() => {
+      jest.useFakeTimers({ now: 1_800_000_000_000 });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    test.each([-60, 60])('rejects a token with age %i seconds', async age => {
+      const { token } = await generateNIP98();
+      jest.setSystemTime(Date.now() + age * 1000);
+      mockRequest.headers = { authorization: `Nostr ${token}` };
+
+      await requireNIP98Auth(mockRequest as Request, mockResponse as Response, nextFunction);
+
+      expect(mockResponse.status).toHaveBeenCalledWith(401);
+      expect(mockRequest).not.toHaveProperty('authenticatedPubkey');
+      expect(nextFunction).not.toHaveBeenCalled();
+    });
+
+    test.each([-59, 59])('accepts a valid token with age %i seconds', async age => {
+      const { token, pubkey } = await generateNIP98();
+      jest.setSystemTime(Date.now() + age * 1000);
+      mockRequest.headers = { authorization: `Nostr ${token}` };
+
+      await requireNIP98Auth(mockRequest as Request, mockResponse as Response, nextFunction);
+
+      expect(mockRequest).toHaveProperty('authenticatedPubkey', pubkey);
+      expect(nextFunction).toHaveBeenCalledTimes(1);
+    });
+  });
+
   test('should authenticate successfully with valid token', async () => {
     const auth = await generateNIP98()
     
